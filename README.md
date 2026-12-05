@@ -1,470 +1,324 @@
-# Da integração frágil à arquitetura resiliente: IA em produção num helpdesk
+# Helpdesk com IA: da integração frágil à arquitetura resiliente
 
-## Descrição
+Entrega do desafio [Da integração frágil à arquitetura resiliente](https://github.com/devfullcycle/desafio-arquitetura-era-ia-1): o enunciado completo está no repositório base.
 
-Neste desafio você recebe uma aplicação com IA do jeito que ela costuma nascer (acoplada, síncrona, com o provider espalhado pelo código), mede o quanto isso custa e a leva, com decisões registradas e evidência medida, até um estado em que trocar de modelo ou de provider é uma mudança de configuração, e não um projeto.
+| marco | o que é |
+|---|---|
+| tag `v1-coupled` | a aplicação como foi recebida (`app/` idêntico ao repositório base) + a suíte de caracterização |
+| tag `v2-decoupled` | a aplicação refatorada, chamando os modelos só pelo gateway, com o mesmo comportamento externo |
+| branch `main` | a versão final: governança e resiliência no gateway e o modo de execução de cada feature decidido |
 
-A aplicação é entregue em Python com FastAPI, e a evolução continua nessa stack. As ferramentas (gateway, testes, medição) ficam a seu critério. As decisões de arquitetura, como o modo de execução de cada feature e a política de fallback, partem das características do contrato e precisam cumprir os critérios de aceite. Cada decisão precisa estar registrada, justificada pelos fatos do problema e comprovada por um efeito observável. O escopo é o que está descrito aqui: componentes, features ou camadas que os requisitos não pedem não são avaliados e só aumentam o que você precisa justificar.
+## Visão geral
 
-## Cenário
+A aplicação deixou de conhecer providers, modelos físicos e chaves. Cada feature pede uma **capacidade lógica** (`helpdesk-classify`, `helpdesk-reply`, `helpdesk-topics`, `helpdesk-extract`) a um **AI Gateway self-hosted (LiteLLM Proxy)**, com uma chave virtual do próprio gateway. Quem decide o modelo físico, guarda as credenciais, aplica orçamento e limite de requisições e faz timeout, retry e fallback é o gateway, por configuração (`gateway/config.yaml`). Dentro de `app/`, um único componente (`adapters.gateway`) fala com o gateway. As features dependem só de portas (`ports.py`) e são montadas no ponto de composição (`main.py`). Cada feature roda no modo que o contrato pede: **F1 e F4 síncronas** com timeout explícito, **F2 em streaming SSE** e **F3 em Asynchronous Request-Reply** (`202` → status → `303`).
 
-O helpdesk de uma loja online colocou IA em quatro pontos do atendimento. Quem fez foi rápido: cada feature chama o SDK do provider direto de dentro do código, uma usa a OpenAI e outra a Anthropic porque "funcionou melhor no teste", as chaves ficam na configuração da aplicação e tudo responde de forma síncrona. Esse código é o `app/` do repositório base.
-
-Três meses depois, a conta chegou. O relatório mensal de temas nunca termina: a requisição morre no proxy da empresa. O atendente olha 15 segundos para uma tela parada esperando a sugestão de resposta. Na última instabilidade de um provider, metade do helpdesk parou junto. E trocar um modelo por outro mais barato exige deploy, porque o nome do modelo está no código.
-
-Você é a pessoa de arquitetura que vai conduzir essa virada. Primeiro, reproduz as dores do sistema que herdou e mede o problema. Depois, planeja, refatora com um agente de IA usando a métrica como juiz, coloca um gateway na frente dos providers e decide, feature por feature, como cada chamada deve ser executada. No fim, qualquer pessoa do time precisa conseguir trocar um modelo, derrubar um provider ou estourar um orçamento e ver o sistema se comportar exatamente como os ADRs dizem.
-
-## Sobre o foco do desafio
-
-O foco é arquitetura, não prompt nem qualidade de texto gerado. Por isso o repositório base traz um provider simulado (`provider-fake`) que imita as APIs da OpenAI e da Anthropic, responde de forma determinística, cobra tokens, tem latência realista e falha sob comando. O fluxo do avaliador roda inteiramente contra ele, sem chave paga. Você pode usar providers reais durante o desenvolvimento se quiser, mas nada da entrega pode depender deles.
-
-Algumas situações no starter travam de propósito. Cada uma tem uma pista (seção Fricções propositais): a intenção é você descobrir a solução, não sofrer no escuro.
-
-## Objetivo
-
-Entregar, num fork público do repositório base, o diagnóstico da aplicação recebida, as decisões de arquitetura registradas (ADRs e plano de refatoração), a medição de acoplamento das três versões e a aplicação evoluída atrás de um AI Gateway, com os modos de execução decididos. O detalhe de cada peça está em Entregável, e os caminhos, em Estrutura obrigatória do entregável.
-
-## Repositório base
-
-https://github.com/devfullcycle/desafio-arquitetura-era-ia-1
-
-Faça o fork e trabalhe na `main` do seu fork. Para conhecer o terreno:
+**Quando um provider cai**, o gateway tenta o primário no máximo 2 vezes (com backoff) e passa para o modelo `large` equivalente do outro provider: as quatro features continuam respondendo, com a mesma qualidade. **Se os dois `large` caírem**, F1, F2 e F3 respondem com o `gpt-fake-mini` (qualidade menor, mas aceitável para triagem, rascunho revisado por humano e painel interno), enquanto **F4 falha explicitamente com `503`**: o `mini` erra o número do pedido em 30% dos tickets, e a extração alimenta uma automação de troca sem revisão humana. Nenhuma requisição chega aos 30 s da borda: as síncronas terminam em até 15 s, o stream envia bytes desde o primeiro segundo e o relatório libera a conexão em menos de 1 s, chegando a `failed` com motivo em até 60 s se não puder terminar.
 
 ```
-cp .env.example .env
-docker compose up -d --build --wait
-curl -s localhost:8000/health
-curl -s -X POST localhost:8000/tickets/classification -H "Content-Type: application/json" \
+cliente ─► edge (nginx, :8000) ─► app (FastAPI) ─► gateway (LiteLLM, :4000) ─► provider-fake (:8090)
+                                                     │  ▲                          openai / anthropic
+                                          gateway-db ┘  └ gateway-init (cria as chaves e termina)
+```
+
+## Diagnóstico da v1
+
+Ambiente: `cp .env.example .env && docker compose up -d --build --wait` no commit da tag `v1-coupled`. Comandos executados pela borda (`localhost:8000`); o registro do provider foi lido com `curl -s "localhost:8090/admin/calls?last=50"` e zerado com `curl -s -X POST localhost:8090/admin/reset` antes de cada cenário.
+
+### Dor 1: o relatório do mês nunca chega (e continua custando depois do 504)
+
+```bash
+curl -s -o /dev/null -w "%{http_code} %{time_total}s\n" -X POST localhost:8000/reports/topics \
+  -H "Content-Type: application/json" -d '{"start": "2026-08-01", "end": "2026-08-31"}'
+# acompanhar depois do 504:
+curl -s "localhost:8090/admin/calls?last=5000" | grep -o '"task":"topics"' | wc -l
+```
+
+**Observado:** `504 Gateway Time-out` do nginx em **30,3 s**. Até o 504 o provider tinha 4 chamadas `topics`; 30, 60, 90 e 120 s **depois** do 504 eram 7, 10, 13 e 16. A aplicação continuou até completar os **34 lotes** (`claude-fake-large`, ~9,8 s cada), terminando 5 min 23 s depois do pedido: 222.114 tokens de entrada e 12.162 de saída, **~US$ 0,85 pagos por um relatório que ninguém recebeu**.
+
+**Causa no código:**
+
+- `app/helpdesk/report.py`, linhas 15–18: um laço **síncrono** chama o modelo para cada lote de 150 tickets, um depois do outro (34 × ~10 s ≈ 5 min 40 s);
+- `app/helpdesk/main.py`, linhas 30–32: a rota devolve o relatório no corpo da própria requisição;
+- `edge/nginx.conf`: `proxy_read_timeout 30s`, o timeout mais curto da cadeia vence;
+- nada cancela o trabalho quando a borda desiste: a thread do FastAPI segue chamando o provider.
+
+### Dor 2: o atendente olha 15 segundos para uma tela parada
+
+```bash
+curl -s -o /dev/null -w "primeiro byte %{time_starttransfer}s, total %{time_total}s, %{content_type}\n" \
+  -X POST localhost:8000/tickets/reply-suggestion -H "Content-Type: application/json" \
   -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou e já passou do prazo, urgente"}'
 ```
 
-O compose sobe o `provider-fake`, a borda (serviço `edge`) e a aplicação (serviço `app`). O `--wait` faz o comando só retornar quando os serviços estiverem saudáveis.
+**Observado:** `200`, `application/json`, **primeiro byte em 16,2 s = tempo total de 16,2 s**. Nada aparece antes do texto inteiro. `/admin/calls`: `anthropic / claude-fake-large / suggest / stream: false / 200 / 15.951 ms`. O modelo começa a gerar em 0,8 s, mas a aplicação espera os ~600 tokens.
 
-No seu fork, o `README.md` passa a ser o seu (seções obrigatórias em Entregável). O enunciado continua disponível no repositório base.
+**Causa no código:** `app/helpdesk/llm.py`, linhas 20–26 (`messages.create` sem `stream`) e `app/helpdesk/suggestion.py`, linha 6, que devolve a sugestão inteira num JSON (`main.py`, linhas 20–22).
 
-## Contexto
+### Dor 3: com um provider fora do ar ou travado, metade do helpdesk para
 
-### O que o repositório base traz
-
-- `provider-fake/` (não alterar): o provider simulado, em container, exposto em `http://localhost:8090` (dentro do compose, `http://provider-fake:8090`). Documentação completa em `provider-fake/README.md`.
-- `app/` (entregue; é o que você evolui): a aplicação do helpdesk, descrita em A aplicação existente.
-- `edge/` (não alterar): a borda, um nginx que representa o proxy reverso da empresa. Ele é a porta de entrada oficial do helpdesk em `http://localhost:8000` e encaminha tudo para `http://app:8080`. O avaliador usa sempre a borda.
-- `data/tickets.jsonl` (não alterar): 5.000 tickets de agosto de 2026, um JSON por linha, com os campos `id`, `created_at`, `customer_id` e `text`.
-- `docs/adr/0000-template.md`: um template de ADR, que você pode seguir ou substituir.
-- `compose.yaml` e `.env.example`: a base que você estende. As chaves dos providers estão no `.env.example` e chegam hoje à aplicação por `env_file`.
-
-### O provider simulado
-
-Ele imita dois providers distintos, cada um com seu formato nativo:
-
-| Provider | Base URL (dentro do compose) | Formato | Autenticação | Modelos |
-|---|---|---|---|---|
-| `openai` | `http://provider-fake:8090/openai/v1` | Chat Completions (`/chat/completions`) | `Authorization: Bearer <FAKE_OPENAI_KEY>` | `gpt-fake-large`, `gpt-fake-mini` |
-| `anthropic` | `http://provider-fake:8090/anthropic` | Messages (`/v1/messages`) | `x-api-key: <FAKE_ANTHROPIC_KEY>` | `claude-fake-large`, `claude-fake-mini` |
-
-Os SDKs oficiais das duas empresas funcionam contra ele apontando a base URL. Os dois formatos suportam streaming (SSE) no padrão de cada provider. As chaves aceitas estão no `.env.example`.
-
-O que você precisa saber para o desafio (o resto está no README do provider):
-
-- O modelo simulado entende quatro tarefas. A primeira linha da mensagem do usuário deve ser `TASK: classify`, `TASK: suggest`, `TASK: topics` ou `TASK: extract`, seguida do conteúdo. O formato exato de entrada e saída de cada tarefa está no README do provider. O texto do prompt não é avaliado.
-- Os modelos `large` dos dois providers são equivalentes entre si. Os modelos `mini` são mais rápidos e baratos, e piores: a diferença de qualidade aparece de forma concreta em pelo menos uma das tarefas. Descobrir qual e o quanto importa é parte do desafio.
-- Cada modelo tem janela de contexto, preço por token, tempo até o primeiro token e velocidade de geração declarados no README do provider. A resposta traz `usage` com os tokens consumidos.
-- Endpoints de administração controlam o comportamento e registram tudo:
-
-```
-POST /admin/failures   {"provider": "openai", "model": "gpt-fake-large", "mode": "error_500"}
-                       mode: normal | error_500 | error_429 | timeout | slow | midstream_error
-                       "model" é opcional; sem ele, vale para o provider inteiro
-GET  /admin/calls      últimas chamadas recebidas: provider, model, task, stream, status, tokens, duração
-POST /admin/reset      volta tudo ao modo normal e limpa o registro de chamadas
+```bash
+curl -s -X POST localhost:8090/admin/failures -H "Content-Type: application/json" \
+  -d '{"provider": "anthropic", "mode": "error_500"}'
+# chamar as 4 features (F3 com um dia: {"start": "2026-08-01", "end": "2026-08-01"})
+curl -s -X POST localhost:8090/admin/failures -H "Content-Type: application/json" \
+  -d '{"provider": "anthropic", "mode": "timeout"}'
+# chamar a F2 de novo
 ```
 
-O `/admin/calls` é o instrumento de prova do desafio: é por ele que o avaliador confirma para qual provider e modelo cada requisição foi de fato, quantas tentativas aconteceram e se uma chamada recusada chegou ou não ao provider.
+**Observado:**
 
-### A aplicação existente
+| cenário | F1 | F2 | F3 (1 dia) | F4 | `/admin/calls` |
+|---|---|---|---|---|---|
+| Anthropic `error_500` | 200 (1,4 s) | **500** (1,6 s) | **500** (1,7 s) | 200 (1,3 s) | 3× `claude-fake-large suggest 500`, 3× `claude-fake-large topics 500`: 1 tentativa + 2 retries do SDK, nenhuma tentativa na OpenAI |
+| Anthropic `timeout` | — | **504 da borda** (30,3 s) | — | — | `claude-fake-large suggest`, `status 504`, `duration_ms: null`: a chamada continua pendurada depois do 504 |
+| OpenAI `error_500` | **500** (1,8 s) | — | — | — | 3× `gpt-fake-large classify 500` |
 
-Python 3.12 com FastAPI e os SDKs oficiais `openai` e `anthropic`. O código fica em `app/helpdesk/`:
+**Causa no código:**
 
-- `main.py`: as rotas HTTP das quatro features e o `GET /health`
-- `schemas.py`: os tipos de entrada e saída (pydantic)
-- `config.py`: credenciais dos providers, base URLs, nomes dos modelos físicos de cada feature e parâmetros do relatório
-- `llm.py`: um cliente de SDK por provider e as funções `call_openai` e `call_anthropic`
-- `classification.py`, `suggestion.py`, `extraction.py` e `report.py`: uma feature cada
-- `tickets.py`: a leitura de `data/tickets.jsonl`, montado no container em `/data`
+- `app/helpdesk/llm.py`, linhas 8–9: os clientes `OpenAI(...)` e `Anthropic(...)` são criados **sem `timeout` e sem `max_retries`**, então valem os padrões dos SDKs: **600 s de timeout e 2 retries** em `429`/`5xx`/conexão. Isso é 20 vezes a paciência da borda;
+- `app/helpdesk/config.py`, linhas 9–13: cada feature está presa a um único provider (F1/F4 na OpenAI, F2/F3 na Anthropic), sem destino alternativo, embora os `large` dos dois sejam equivalentes.
 
-F1 e F4 usam o provider `openai`; F2 e F3 usam o `anthropic`, cada um no seu formato nativo. A F3 divide os tickets do período em lotes de 150 e chama o modelo para cada lote, um depois do outro, porque o período inteiro não cabe na janela de contexto. Nenhuma chamada tem timeout ou política de retry configurados: valem os padrões dos SDKs.
+### Dor 4: trocar o modelo exige mudar código e reconstruir
 
-### O contrato do helpdesk
-
-A aplicação escuta em `8080` dentro do compose, como serviço `app`. As quatro features são fixas no que recebem e no resultado que produzem. Na aplicação recebida, as quatro respondem de forma síncrona, com o resultado no corpo da resposta. A forma de entrega (síncrono, streaming ou assíncrono) é o que pode mudar na `main` (requisito 6).
-
-| Feature | Rota | Entrada | Resultado | Características do negócio |
-|---|---|---|---|---|
-| F1 Classificar ticket | `POST /tickets/classification` | `{"ticket_id", "text"}` | `{"ticket_id", "category", "priority"}` | Roda na abertura do ticket, com o cliente esperando a confirmação na tela. Saída curta, de valores fixos. |
-| F2 Sugerir resposta | `POST /tickets/reply-suggestion` | `{"ticket_id", "text"}` | `{"ticket_id", "suggestion"}` | O atendente está olhando a tela e começa a ler e editar assim que o texto aparece. Saída longa. |
-| F3 Relatório de temas | `POST /reports/topics` | `{"start": "2026-08-01", "end": "2026-08-31"}` | `{"start", "end", "total_tickets", "topics": [{"topic", "count", "examples": [ids]}]}` | Lê os tickets do período em `data/tickets.jsonl`. O mês inteiro são 5.000 tickets. Quem pede é um painel interno no navegador, que não expõe callback. Ninguém fica esperando olhando para ele. |
-| F4 Extrair dados do pedido | `POST /tickets/extraction` | `{"ticket_id", "text"}` | `{"ticket_id", "order_number", "product"}` | Alimenta uma automação de troca e devolução sem revisão humana. Um campo errado gera uma troca errada, que custa frete, estoque e cliente. |
-
-Valores permitidos: `category` em `delivery`, `payment`, `exchange_return`, `product_defect`, `other`; `priority` em `low`, `medium`, `high`; `order_number` no formato `#` seguido de 6 dígitos, ou `null` quando o ticket não cita pedido; `product` texto ou `null`.
-
-A aplicação também expõe `GET /health`, que responde `200`.
-
-### Fricções propositais
-
-São situações intencionais. Cada uma tem uma pista.
-
-- A borda tem paciência limitada. Ela encerra a requisição com `504` quando a aplicação passa 30 segundos sem enviar nenhum byte. Pista: em uma cadeia de proxies, o timeout mais curto vence, e normalmente não é o seu. Leia `edge/nginx.conf`.
-- Desistir não é cancelar. Quando a borda devolve `504`, a aplicação recebida continua trabalhando. Pista: peça o relatório do mês, espere o `504` e acompanhe o `/admin/calls` pelos minutos seguintes. Quem está pagando por esses tokens?
-- Os padrões dos SDKs não foram pensados para o seu orçamento de latência. Pista: descubra qual é o timeout e quantos retries os SDKs `openai` e `anthropic` fazem por padrão, e compare com os 30 segundos da borda.
-- O modelo barato não é tão bom. Pista: antes de decidir onde aceitar um fallback com modelo fraco, chame cada tarefa nos dois tamanhos e compare as saídas.
-
-## Tecnologias obrigatórias
-
-- Docker e Docker Compose v2
-- Git, com as tags exigidas publicadas no fork (`git push --tags`)
-- Um AI Gateway self-hosted rodando como serviço `gateway` no compose. O LiteLLM Proxy, visto no curso, é a sugestão; qualquer outro vale se entregar as capacidades do requisito 5. Gateways SaaS não são aceitos, porque o avaliador precisa subir tudo localmente.
-- A aplicação continua em Python 3.12 com FastAPI. Biblioteca de testes e ferramenta de medição à sua escolha.
-
-É proibido alterar `provider-fake/`, `edge/` e `data/`.
-
-## Requisitos
-
-Cada requisito está amarrado a um conceito dos módulos 01 a 04. Leia o porquê antes da tarefa: é ele que diz se você resolveu de verdade ou só cumpriu tabela.
-
-### 1. Conhecer a aplicação recebida
-
-Por quê. Não dá para afirmar que uma arquitetura melhorou sem um ponto de partida medido, e não dá para decidir nada sem entender onde a dor mora. O cenário descreve quatro dores; antes de mexer em qualquer linha, você as reproduz e as transforma em fatos observáveis. É desse diagnóstico que os seus ADRs vão partir.
-
-Tarefa.
-
-- Suba o ambiente e exercite as 4 features pela borda (`localhost:8000`)
-- Reproduza as quatro dores do cenário, usando os modos de falha do provider simulado quando for o caso: o relatório do mês não chega; a sugestão de resposta deixa o atendente esperando sem ver nada; com um provider fora do ar ou travado, parte do helpdesk para; trocar o modelo de uma feature exige mudar código e reconstruir a aplicação
-- Registre o diagnóstico na seção "Diagnóstico da v1" do README: para cada dor, o comando executado, o que foi observado (status, tempo, registros de `/admin/calls`) e em qual trecho de `app/` a causa está
-- Não altere `app/` nesta etapa. A única exceção é demonstrar a dor da troca de modelo: você pode alterar `app/` temporariamente para isso, desde que desfaça a alteração antes da tag `v1-coupled`.
-
-### 2. Testes de caracterização
-
-Por quê. Refatoração é mudança de estrutura sem mudança de comportamento; se o comportamento mudou, foi reescrita disfarçada. Os testes de caracterização (Feathers) fixam o que o sistema faz hoje e são a rede de segurança que permite entregar a refatoração a um agente de IA sem medo.
-
-Tarefa.
-
-- Escreva, em `tests/characterization/`, uma suíte que exercita as 4 features pela API HTTP e fixa o comportamento observado da `v1-coupled`, incluindo pelo menos um caso de erro de entrada por feature. A suíte fixa o corpo das respostas (campos e valores), não só o status HTTP.
-- A suíte roda com um único comando documentado no README, contra a aplicação no compose
-- Quando a suíte passar contra a aplicação recebida, marque o commit com a tag `v1-coupled`. Nesse commit, `app/` é exatamente o do repositório base.
-- A suíte é a mesma nas tags `v1-coupled` e `v2-decoupled` e passa nas duas. Na `main`, ela pode ser atualizada para o contrato novo das features que mudaram de modo de execução (requisito 6); a igualdade é exigida só entre as duas tags.
-
-### 3. Medir antes de mexer
-
-Por quê. Sem número, "isso está acoplado demais" é opinião, e a discussão vira preferência pessoal. O módulo 02 transforma opinião em medida com a Main Sequence: cada componente vira um ponto no gráfico A × I, e a refatoração ganha um critério de pronto observável.
-
-Tarefa.
-
-- Escreva (ou adapte) um script em `metrics/` que recebe o caminho do código a medir (a pasta `app/helpdesk/` de qualquer checkout) e calcula, por componente, Ca, Ce, I, A e D segundo a régua abaixo
-- O script grava `metrics/results/<name>.csv` com o cabeçalho exato `component,ca,ce,i,a,d` e um gráfico A × I com a Main Sequence traçada
-- A régua é fixa, para que as medições de todos sejam comparáveis: componente é cada módulo `.py` de `app/helpdesk/`, incluindo subpastas, identificado pelo caminho com pontos (ex.: `adapters.gateway`), exceto os `__init__.py`; uma dependência é um import, relativo ou absoluto, que resolve para outro componente (ex.: `from ..ports import Gateway` ou `from helpdesk import config`); bibliotecas externas e da biblioteca padrão não contam; Ca é quantos componentes importam este, Ce é quantos este importa; I = Ce / (Ce + Ca), ou 0 quando os dois são zero; A é o número de classes abstratas (que herdam de `typing.Protocol` ou `abc.ABC`) dividido pelo total de classes do módulo, ou 0 quando o módulo não tem classes; D = |A + I - 1|; valores arredondados para 2 casas.
-- Componentes concretos que quase nunca mudam (ex.: tipos de valor do domínio) caem na zona de dor pela fórmula sem serem um problema real. Se for o caso, declare-os no ADR da métrica como estáveis por natureza, com justificativa. É uma leitura crítica da métrica, não uma brecha: o componente que chama o gateway e os componentes das features não entram nessa lista.
-- Meça a `v1-coupled` e versione o resultado (`metrics/results/v1-coupled.csv` e o gráfico). O script nasce depois da tag: para medir uma tag, rode o script da sua branch sobre um checkout dela (ex.: `git worktree add ../v1 v1-coupled`).
-
-### 4. Planejar, pilotar e refatorar com agente (tag `v2-decoupled`)
-
-Por quê. O agente de IA é persuasivo, mas não é confiável para avaliar o próprio trabalho. O ciclo do módulo 02 resolve isso casando o agente, que não é determinístico, com testes e métrica, que são. E o primeiro plano quase nunca sobrevive ao contato com a medição: por isso existe piloto antes de escalar.
-
-Tarefa.
-
-- Escreva `docs/refactoring-plan.md` com os componentes-alvo, a estratégia para cada um (aumentar A, reduzir Ca, inverter a dependência, compor em vez de herdar) e o critério de pronto baseado na métrica
-- Execute um piloto em um único componente antes de escalar, e registre no plano a medição antes e depois do piloto
-- Registre no plano pelo menos uma revisão (o que mudou do plano original e por quê, com base no que o piloto ou a medição mostrou)
-- Faça a refatoração com um agente de IA de sua escolha. Registre no plano como foi o handoff: o que você entregou ao agente, como a métrica e os testes foram usados para aceitar ou rejeitar o que ele produziu.
-- Coloque o gateway na frente dos providers nesta etapa. O mínimo exigido na `v2-decoupled` é: a aplicação chama os modelos só pelo gateway, usando nomes lógicos e uma chave do próprio gateway, sem as chaves dos providers. Governança, resiliência e fallback (requisito 5) podem entrar depois da tag.
-- Nesta tag, o comportamento externo não muda: mesmas rotas, mesmos modos de resposta, suíte de caracterização passando sem alteração. Mantenha um modelo `large` por trás de cada capacidade: os dois `large` são equivalentes e dão a mesma saída, mas um `mini` muda as saídas que a suíte fixou.
-- Meça com o mesmo script e versione `metrics/results/v2-decoupled.csv` e o gráfico
-- Marque o commit com a tag `v2-decoupled`
-
-### 5. O AI Gateway
-
-Por quê. Na `v1`, a aplicação depende de detalhes concretos e voláteis: o provider, o nome do modelo, o formato da API, a credencial. É acoplamento no sentido exato do módulo 02, e o gateway é a inversão de dependência aplicada à IA: a aplicação passa a pedir uma capacidade, e quem decide o modelo físico é a infraestrutura. Credencial, custo, limites e resiliência saem de cada serviço e vão para um lugar só.
-
-Tarefa. O gateway roda como serviço `gateway` no compose, com a configuração versionada em `gateway/`, e entrega:
-
-- Capacidades lógicas: a aplicação só conhece nomes lógicos definidos por você. Nenhum nome de modelo físico (`gpt-fake-*`, `claude-fake-*`) aparece em `app/`.
-- Credenciais fora da aplicação: as chaves dos providers vivem só no gateway. A aplicação usa uma chave do próprio gateway (virtual key ou equivalente).
-- Troca de modelo por configuração: mudar o modelo físico por trás de uma capacidade exige alterar só a configuração do gateway e reiniciar só o gateway. A aplicação não é reconstruída nem reiniciada.
-- Governança mínima: pelo menos uma chave com orçamento (budget) e uma com limite de requisições. Uma requisição fora do limite é recusada pelo gateway antes de chegar ao provider.
-- Resiliência: timeout explícito, retry limitado e com backoff para falhas transitórias, e fallback técnico para um destino equivalente em outro provider, para toda capacidade. O número máximo de tentativas por destino (primário, fallback técnico e, se houver, modelo fraco) é declarado no README.
-- Fallback com modelo fraco: decidido feature por feature. Para cada feature, você decide se, sem nenhum modelo `large` disponível, vale responder com um `mini` ou falhar explicitamente. Essa decisão é de produto, não só de infra, e precisa estar no ADR com a evidência que a sustenta.
-
-Cada mecanismo pode morar no gateway ou na aplicação, desde que o efeito observável aconteça e o ADR diga onde ele está.
-
-Pistas de ferramenta, para não perder tempo com o que não é arquitetura: gateways que oferecem chaves virtuais e orçamento costumam precisar de um banco de dados, e as chaves precisam ser criadas sem passo manual; o gateway pode não conhecer o preço dos modelos simulados e, nesse caso, calcula custo zero e o orçamento nunca estoura (os preços estão no README do provider); e retries configurados em mais de um lugar (SDK, gateway, aplicação) se multiplicam, o que o `/admin/calls` mostra na hora.
-
-### 6. Decidir o fluxo de cada feature (`main`)
-
-Por quê. Uma chamada a LLM não se comporta como uma chamada HTTP comum: demora segundos, custa por token, chega aos poucos e prende conexões. Escolher entre síncrono, streaming e assíncrono é decisão arquitetural, e a pergunta certa não é "qual adotar", é "qual para cada caso de uso". Cada escolha tem custo: o assíncrono ganha capacidade e paga com estado distribuído e peças a operar.
-
-Tarefa.
-
-- Para cada feature, decida o modo de execução a partir das características do contrato e registre as quatro decisões num único ADR de execução, com uma seção por feature e a pergunta da árvore de decisão que sustentou cada uma ("alguém está esperando agora?", "cabe no orçamento de latência?", "é consumível aos poucos?")
-- Meça a `main` com o mesmo script e versione `metrics/results/main.csv` e o gráfico
-
-A versão final precisa cumprir os requisitos de experiência abaixo, medidos sempre pela borda (`localhost:8000`). Os limites de tempo valem com o provider simulado no modo normal, salvo quando o item diz outra coisa.
-
-- F1 entrega o resultado completo em até 3 s
-- F2 mostra o primeiro trecho do texto da sugestão em até 1,5 s, e o texto continua chegando até completar
-- F3 aceita o pedido do mês inteiro (`2026-08-01` a `2026-08-31`) respondendo em até 1 s, e o relatório completo, cobrindo os 5.000 tickets, fica disponível depois para quem pediu
-- Nenhuma requisição, de nenhuma feature, termina em `504` da borda, inclusive nos cenários de falha do provider descritos nos critérios
-- Se usar streaming: `Content-Type: text/event-stream`, e um erro no meio do stream chega ao cliente como evento `error` dentro do próprio stream, no formato de Contratos sugeridos (o status HTTP já foi enviado). O modo `midstream_error` do provider simulado provoca exatamente essa falha.
-- Se usar Asynchronous Request-Reply: `202 Accepted` com os headers `Location` e `Retry-After`; a URL de status responde `200` com o estado (`pending`, `running` ou `failed`, este com o motivo) enquanto a tarefa não termina com sucesso, e `303 See Other` apontando para o resultado quando ela chega a `done`. Uma tarefa que não consegue terminar chega a `failed` em até 60 s e nunca fica presa em `running`.
-- Qualquer feature síncrona tem timeout explícito, e nenhuma fica pendurada quando o provider trava: responde com sucesso (via fallback) ou com erro explícito em até 15 s
-
-A mudança de modo de resposta é uma evolução deliberada do contrato, e por isso acontece depois da tag `v2-decoupled`. Atualize (ou complemente) os testes na `main` para o novo contrato. A suíte de caracterização nas tags continua sendo o registro do comportamento antigo.
-
-### 7. Decisões nos três níveis
-
-Por quê. O mesmo termo "arquiteto" muda de significado conforme o nível: corporativa decide qual problema resolver, solução decide como resolver e software decide como construir. Decisões de IA caem nos três, e localizar cada uma no nível certo diz quem precisa participar dela e quanto tempo ela deve durar.
-
-Tarefa.
-
-- Registre as decisões em `docs/adr/`, um arquivo por decisão, com contexto, opções consideradas, decisão e consequências. Cada ADR tem uma linha `Nível: corporativa`, `Nível: solução` ou `Nível: software`.
-- Os ADRs cobrem no mínimo: a escolha e a posição do gateway; as capacidades lógicas e o mapeamento para modelos físicos; o modo de execução, num ADR único com uma seção por feature; a política de fallback (técnico e com modelo fraco), que pode ser um ADR único com uma seção por feature; a governança de chaves, orçamentos e limites; a leitura da métrica, com as exceções declaradas (se houver)
-- Há pelo menos uma decisão em cada um dos três níveis (ex.: uma política de quais providers a empresa aceita, ou um teto de gasto mensal com IA, cabe no nível corporativo)
-
-## Restrições (não negociáveis)
-
-- `provider-fake/`, `edge/` e `data/` não são alterados. As fricções são resolvidas na sua aplicação, no seu gateway ou no seu compose.
-- Na `v2-decoupled` e na `main`, toda chamada a modelo passa pelo gateway. O código em `app/` não chama o `provider-fake` diretamente. Os testes podem usar os endpoints `/admin`.
-- Na `v2-decoupled` e na `main`, as chaves `FAKE_OPENAI_KEY` e `FAKE_ANTHROPIC_KEY` não aparecem em `app/` nem no ambiente do serviço `app`.
-- A refatoração evolui o código de `app/`. Reescrever a aplicação do zero, ou em outra linguagem, descaracteriza a entrega.
-- A régua da métrica é a do requisito 3, nas três medições. Um script que mede com outra régua invalida a comparação.
-- O fluxo do avaliador não depende de provider real nem de qualquer serviço externo além das imagens públicas usadas no compose.
-- Cada serviço que você adicionar ao compose além de `app` e `gateway` (fila, banco, worker) precisa de um ADR que justifique sua existência a partir de um requisito.
-- Se encontrar uma limitação real na ferramenta de gateway escolhida, documente-a no ADR e resolva na aplicação em vez de desistir do efeito exigido.
-
-## Fora de escopo
-
-- Cache de qualquer tipo, RAG, observabilidade além de logs, evals de qualidade e segurança (prompt injection, guardrails). São temas dos módulos seguintes e do próximo desafio.
-- Qualidade do texto gerado e escrita de prompts. O provider é simulado; o texto do prompt não é avaliado.
-- Autenticação dos usuários do helpdesk, frontend e deploy em nuvem.
-- Sobreviver a um reinício da aplicação com tarefas assíncronas em andamento. Se você persistir estado, ótimo, mas não é cobrado.
-- Cancelar a geração no provider quando o cliente fecha a conexão de streaming.
-- Batch API real dos providers. O provider simulado não a implementa.
-- Deduplicar pedidos repetidos de relatório para o mesmo período.
-- Circuit breaker. Timeout, retry e fallback são exigidos; circuit breaker não é cobrado.
-
-## Contratos sugeridos
-
-Os exemplos abaixo são o formato de referência de cada modo e a base dos critérios. Siga-os; se precisar de algum campo adicional, documente no README.
-
-Síncrono:
-
-```
-POST /tickets/classification
-{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou e já passou do prazo, urgente"}
-
-200 OK
-{"ticket_id": "TK-00042", "category": "delivery", "priority": "high"}
+```bash
+# 1. editar app/helpdesk/config.py: CLASSIFICATION_MODEL = "gpt-fake-mini"
+docker compose restart app            # sem rebuild
+curl -s -X POST localhost:8000/tickets/classification -H "Content-Type: application/json" \
+  -d '{"ticket_id": "TK-1", "text": "pedido atrasado"}'
+docker compose up -d --build --wait app   # com rebuild
+curl -s -X POST localhost:8000/tickets/classification -H "Content-Type: application/json" \
+  -d '{"ticket_id": "TK-1", "text": "pedido atrasado"}'
+# 3. git checkout -- app/helpdesk/config.py && docker compose up -d --build --wait app
 ```
 
-Streaming:
+**Observado:** depois do `restart` sem rebuild, `/admin/calls` ainda mostra `gpt-fake-large`: o código está gravado na imagem. Só depois do **rebuild (11,1 s) e da recriação do container** a chamada aparece como `gpt-fake-mini`. A alteração foi desfeita antes da tag (`app/` na tag é idêntico ao do repositório base).
 
-```
-POST /tickets/reply-suggestion
-{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou e já passou do prazo, urgente"}
+**Causa no código:** `app/helpdesk/config.py`, linhas 10–13 (nomes de modelos físicos como constantes) e `app/Dockerfile` (`COPY helpdesk ./helpdesk`): configuração de infraestrutura empacotada junto com o código da aplicação.
 
-200 OK
-Content-Type: text/event-stream
+### Reconhecimento: `large` × `mini` (base do ADR de fallback)
 
-data: {"chunk": "Olá! Sinto muito pelo atraso"}
-data: {"chunk": " na entrega do seu pedido"}
-...
-event: end
-data: {"ticket_id": "TK-00042"}
-```
+Cada tarefa chamada direto no provider simulado nos dois tamanhos:
 
-Falha no meio do stream (o status `200` já foi enviado; o stream termina logo depois do evento):
+| tarefa | amostra | `mini` diferente do `large` |
+|---|---|---|
+| `classify` | 300 tickets | 0 (0%) |
+| `extract` | 300 tickets | **90 (30%)**: pega o número da nota fiscal no lugar do pedido, perde o produto |
+| `topics` | 5 lotes de 150 | 0 |
+| `suggest` | 1 ticket | mesmo conteúdo, menos da metade do tamanho (1.099 contra 2.451 caracteres) |
 
-```
-data: {"chunk": "Olá! Sinto muito pelo atraso"}
-...
-event: error
-data: {"ticket_id": "TK-00042", "message": "A geração foi interrompida"}
-```
+## Como rodar
 
-Assíncrono:
+Pré-requisitos: Docker com Compose v2 e Python 3.11+ (para testes e métrica, que rodam no host contra o compose).
 
-```
-POST /reports/topics
-{"start": "2026-08-01", "end": "2026-08-31"}
+```bash
+# subir (aplicação, gateway, banco do gateway, provider simulado e borda)
+cp .env.example .env
+docker compose up -d --build --wait
+curl -s localhost:8000/health
 
-202 Accepted
-Location: /reports/topics/status/7f3a
-Retry-After: 5
+# testes (no host)
+pip install -r tests/requirements.txt
+python -m pytest tests/characterization -q     # caracterização (~40 s)
+python -m pytest tests/acceptance -q           # critérios de aceite da main: experiência, fallback, governança (~3 min)
 
-GET /reports/topics/status/7f3a
-200 OK   {"state": "running", "progress": "1800/5000"}
-
-GET /reports/topics/status/7f3a
-303 See Other
-Location: /reports/topics/7f3a
-
-GET /reports/topics/7f3a
-200 OK   {"start": "2026-08-01", "end": "2026-08-31", "total_tickets": 5000, "topics": [...]}
+# métrica de acoplamento
+pip install -r metrics/requirements.txt
+python metrics/coupling.py app/helpdesk main   # grava metrics/results/main.csv e main.png
+# medir uma tag com o script da main:
+git worktree add ../v1 v1-coupled
+python metrics/coupling.py ../v1/app/helpdesk v1-coupled
+git worktree add ../v2 v2-decoupled
+python metrics/coupling.py ../v2/app/helpdesk v2-decoupled
 ```
 
-## Critérios de Aceite
+- `tests/characterization/`: o mesmo arquivo nas tags `v1-coupled` e `v2-decoupled` (`git diff v1-coupled v2-decoupled -- tests/characterization/` vazio), onde passa com 13 testes. Na `main` ela foi **atualizada para o contrato novo** de F2 (SSE) e F3 (202/303), fixando as mesmas saídas (mesmo golden).
+- `tests/acceptance/`: só na `main`. Provoca as falhas pelo `/admin` do provider e confere `/admin/calls`. Antes de cada teste o provider é zerado (`/admin/reset`).
+- Variáveis opcionais dos testes: `HELPDESK_URL` (padrão `http://localhost:8000`), `PROVIDER_URL` (`http://localhost:8090`), `GATEWAY_PUBLIC_URL` (`http://localhost:4000`).
 
-A entrega é avaliada contra os critérios abaixo. Todos são obrigatórios.
+## Métrica
 
-Diagnóstico e caracterização
+Régua do requisito 3, implementada em [`metrics/coupling.py`](metrics/coupling.py) (análise de AST; imports relativos e absolutos; `Protocol`/`ABC` como abstratas). Resultados em [`metrics/results/`](metrics/results/).
 
-☐ A seção "Diagnóstico da v1" do README registra as quatro dores do cenário, cada uma com o comando executado, o resultado observado e o trecho de `app/` onde está a causa
-☐ A tag `v1-coupled` existe no fork, e nela `app/` é idêntico ao do repositório base
-☐ A suíte de caracterização fixa o corpo das respostas das 4 features (não só o status), roda com o comando documentado e passa na `v1-coupled` e na `v2-decoupled`
-☐ `git diff v1-coupled v2-decoupled -- tests/characterization/` não mostra diferença
+| v1-coupled | v2-decoupled | main |
+|---|---|---|
+| ![v1](metrics/results/v1-coupled.png) | ![v2](metrics/results/v2-decoupled.png) | ![main](metrics/results/main.png) |
 
-Métrica de acoplamento
+**Leitura:**
 
-☐ `metrics/results/` contém, para `v1-coupled`, `v2-decoupled` e `main`, um CSV com o cabeçalho `component,ca,ce,i,a,d` e um gráfico A × I com a Main Sequence
-☐ Rodar o script da `main` sobre um checkout da `v1-coupled` reproduz o CSV versionado para essa tag
-☐ Os CSVs seguem a régua do requisito 3, e a medição da `v1-coupled` bate com a recalculada pelo avaliador
-☐ Na `main`, nenhum componente está na zona de dor (ao mesmo tempo A < 0,5, I < 0,5 e D ≥ 0,5), exceto os declarados no ADR da métrica como estáveis por natureza, com justificativa; o componente que chama o gateway e os componentes das features não podem ser exceção
-☐ Na `main`, o código que chama o gateway (SDK ou cliente HTTP) fica em um único componente de `app/`, identificado no README, e nenhum componente de feature o importa; só o ponto de composição da aplicação (onde os componentes são montados, ex.: `main.py`) pode depender dele
+- **v1-coupled:** tudo tem A = 0. Três pontos na zona de dor: `config` (Ca 6, D 1,00), `llm` (Ca 4, D 0,80) e `schemas` (Ca 5, D 1,00). Os dois primeiros são exatamente onde moram as dores do diagnóstico: o que todo mundo importa (modelo físico, chave, SDK) é também o que mais muda.
+- **v2-decoupled:** `config` e `llm` **saíram do gráfico**. A configuração passou a ser lida só no ponto de composição, e a chamada ao modelo virou a porta `ports.TextGenerator` (A = 1,00, D = 0,00, sobre a Main Sequence) mais o adaptador `adapters.gateway` (Ca = 1, só `main`). O componente mais importado do sistema passou a ser abstrato. As features foram de I 0,75 para 0,67: dependem só de `ports` e `schemas`.
+- **main:** entram `adapters.memory_jobs` (execução assíncrona, atrás da porta `JobRunner`) e as exceções do contrato da porta. `ports` vai para A = 0,67, D = 0,33, ainda longe da zona. **Nenhum componente na zona de dor além de `schemas`.**
 
-Plano e refatoração
+**Exceção declarada** ([ADR 0008](docs/adr/0008-leitura-da-metrica.md)): `schemas`, estável por natureza. São os tipos do contrato HTTP fixado pelo enunciado, sem nenhuma linha alterada da v1 até a `main`.
 
-☐ `docs/refactoring-plan.md` contém os componentes-alvo, a estratégia de cada um, o critério de pronto, o piloto com medição antes e depois, pelo menos uma revisão justificada e o registro do handoff para o agente
-☐ A tag `v2-decoupled` existe, e nela a aplicação já chama os modelos exclusivamente pelo gateway
+**Componente que chama o gateway:** `adapters.gateway` ([`app/helpdesk/adapters/gateway.py`](app/helpdesk/adapters/gateway.py)). É o único que importa o SDK `openai`; nenhuma feature o importa, e só `main` depende dele (Ca = 1).
 
-Gateway
+## Tabela de capacidades
 
-☐ `grep -rE "gpt-fake|claude-fake" app/` não retorna nada na `main`
-☐ `grep -rE "FAKE_OPENAI_KEY|FAKE_ANTHROPIC_KEY|sk-fake-openai|sk-ant-fake" app/` não retorna nada, `docker compose exec app env` não contém as chaves dos providers, e a definição do serviço `app` em `docker compose config` não recebe essas chaves por variável, `env_file` ou arquivo montado
-☐ Seguindo o README, trocar o modelo físico de uma capacidade exige alterar só a configuração do gateway e reiniciar só o serviço `gateway`; a próxima chamada aparece em `/admin/calls` com o novo modelo, e o serviço `app` não foi reiniciado
-☐ O roteiro de governança do README, executado como descrito, mostra uma requisição recusada por orçamento e outra recusada por limite de requisições, e o número de chamadas em `/admin/calls` não aumenta com as requisições recusadas
-☐ Com o provider primário de uma capacidade em `error_500`, a feature correspondente responde com sucesso, e `/admin/calls` mostra as tentativas no primário (no máximo o número declarado no README) seguidas do sucesso no destino equivalente do outro provider
-☐ Com os dois modelos `large` em `error_500`, cada uma das 4 features se comporta exatamente como declarado na tabela de fallback do README
+Configuração em [`gateway/config.yaml`](gateway/config.yaml). Decisões em [0003](docs/adr/0003-capacidades-logicas-e-mapeamento.md) e [0005](docs/adr/0005-politica-de-fallback.md).
 
-Fluxos de chamada (medidos pela borda, `localhost:8000`)
+| capacidade lógica | feature | modelo primário | fallback técnico | política com modelo fraco | máx. tentativas por destino | timeout por destino |
+|---|---|---|---|---|---|---|
+| `helpdesk-classify` | F1 Classificar | `openai/gpt-fake-large` | `anthropic/claude-fake-large` | **aceita** `openai/gpt-fake-mini` | primário 2 · técnico 2 · fraco 2 | 4 s |
+| `helpdesk-reply` | F2 Sugerir resposta | `anthropic/claude-fake-large` | `openai/gpt-fake-large` | **aceita** `openai/gpt-fake-mini` | primário 2 · técnico 2 · fraco 2 | 3 s até o 1º byte |
+| `helpdesk-topics` | F3 Relatório | `anthropic/claude-fake-large` | `openai/gpt-fake-large` | **aceita** `openai/gpt-fake-mini` | primário 2 · técnico 2 · fraco 2 | 20 s por lote |
+| `helpdesk-extract` | F4 Extrair | `openai/gpt-fake-large` | `anthropic/claude-fake-large` | **recusa**: falha explícita | primário 2 · técnico 2 | 4 s |
 
-☐ F1 entrega o resultado completo em até 3 s
-☐ `curl -N` na F2 mostra o primeiro trecho do texto em até 1,5 s, e o primeiro trecho chega antes da metade do tempo total da resposta
-☐ O pedido da F3 para `2026-08-01` a `2026-08-31` responde em até 1 s, e o relatório obtido depois tem `total_tickets` igual a 5000, com as chamadas da tarefa `topics` que o produziram registradas em `/admin/calls`
-☐ Com os dois providers inteiros em `error_500`, um novo pedido de relatório da F3 chega a um estado de falha visível ao cliente, com motivo, em até 60 s
-☐ Com o provider primário da F1 em `timeout`, a F1 responde (com sucesso via fallback ou com erro explícito) em até 15 s
-☐ Nenhuma das verificações acima produz `504` da borda
-☐ Cada modo usado segue o contrato do padrão descrito no requisito 6; se a F2 usa streaming, com o provider primário dela em `midstream_error` o cliente recebe um evento `error` no formato de Contratos sugeridos
+- **2 tentativas = 1 + 1 retry**, só em erro transitório (`5xx`, `429`), com backoff exponencial (0,5 s × 2ⁿ + jitter; respeita `Retry-After`). **Timeout não é repetido** no mesmo destino: vai direto ao próximo. `400`/`401` não são repetidos.
+- Retry só no gateway: a aplicação usa o SDK com `max_retries=0`.
+- Além do timeout por destino, cada feature tem o próprio limite: 12 s (F1, F4 e F2 até o primeiro trecho) e 55 s de prazo para a tarefa da F3.
 
-Decisões
+## Tabela de fallback
 
-☐ `docs/adr/` contém os ADRs mínimos listados no requisito 7, cada um com a linha `Nível:` preenchida
-☐ Existe pelo menos um ADR em cada nível (corporativa, solução e software)
-☐ O ADR de fallback traz, para cada feature, a decisão sobre o modelo fraco e a evidência observada no provider simulado que a sustenta
-☐ O ADR de execução tem uma seção por feature, cada uma citando as características do contrato que levaram à decisão, e o comportamento implementado bate com ele
+O que acontece **sem nenhum modelo `large` disponível** (os dois em falha):
 
-README e consistência geral
+| feature | resposta | status |
+|---|---|---|
+| F1 Classificar | classificação gerada pelo `gpt-fake-mini` (idêntica ao `large` em 300/300 tickets medidos) | `200` |
+| F2 Sugerir resposta | stream da sugestão gerada pelo `gpt-fake-mini` (mais curta), terminando em `event: end` | `200` `text/event-stream` |
+| F3 Relatório | relatório completo gerado pelo `gpt-fake-mini` (mesmos temas nos lotes medidos) | `202` → status → `303` → `200` |
+| F4 Extrair | **falha explícita**, sem chamar o `mini`: `{"detail": "Serviço de IA indisponível para esta operação. Tente novamente em instantes.", "capability": "helpdesk-extract", "reason": "gateway respondeu 500"}` + `Retry-After: 30` | `503` |
 
-☐ O README contém todas as seções listadas em Entregável
-☐ `cp .env.example .env && docker compose up -d --build --wait` na `main` sobe tudo, e `curl -s localhost:8000/health` logo em seguida retorna 200, sem passos manuais adicionais
-☐ `provider-fake/`, `edge/` e `data/` não foram alterados
-☐ Todo serviço do compose além de `provider-fake`, `edge`, `app` e `gateway` tem um ADR que o justifica a partir de um requisito
+Se **nenhum modelo** responder (os dois providers inteiros fora): F1 e F4 → `503` no mesmo formato acima; F2 → `503` antes de abrir o stream (ou `event: error` se o texto já tinha começado); F3 → `200 {"state": "failed", "reason": "lote N/34: nenhum modelo disponível (...)"}` em até 60 s.
 
-## Estrutura obrigatória do entregável
+## Fluxos
 
-```
-.
-├── README.md                      (substituído pelo aluno)
-├── compose.yaml                   (você estende)
-├── .env.example                   (você estende)
-├── provider-fake/                 (não alterar)
-├── edge/                          (não alterar)
-├── data/
-│   └── tickets.jsonl              (não alterar)
-├── app/                           (entregue; você evolui) a aplicação do helpdesk
-├── gateway/                       (você cria) configuração do gateway
-├── tests/
-│   └── characterization/          (você cria)
-├── metrics/                       (você cria) o script
-│   └── results/                   v1-coupled, v2-decoupled e main (CSV + gráfico)
-└── docs/
-    ├── refactoring-plan.md        (você cria)
-    └── adr/                       (você cria) um arquivo por decisão
+Decisões e perguntas da árvore em [ADR 0004](docs/adr/0004-modo-de-execucao-por-feature.md). Sempre pela borda.
+
+### F1 Classificar ticket: síncrono (até 3 s; timeout de 12 s)
+
+```bash
+curl -s -X POST localhost:8000/tickets/classification -H "Content-Type: application/json" \
+  -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou e já passou do prazo, urgente"}'
+# 200 {"ticket_id":"TK-00042","category":"delivery","priority":"high"}
 ```
 
-Outros arquivos que sua solução precisar (Dockerfiles, scripts, testes da `main`, serviços extras como fila ou banco) podem ficar onde fizer sentido, desde que sejam declarados no compose e no README.
+### F2 Sugerir resposta: streaming SSE (primeiro trecho em ~1 s)
 
-## Entregável
+```bash
+curl -N -X POST localhost:8000/tickets/reply-suggestion -H "Content-Type: application/json" \
+  -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou e já passou do prazo, urgente"}'
+# 200 Content-Type: text/event-stream
+# data: {"chunk": "Olá!"}
+# data: {"chunk": " Sinto"}
+# ...
+# event: end
+# data: {"ticket_id": "TK-00042"}
+```
 
-Você entrega um link: o seu fork público no GitHub, com a versão final na branch `main` e as tags `v1-coupled` e `v2-decoupled` publicadas. As tags marcam estados reais da evolução: uma tag sobre um commit que não cumpre o que o requisito dela exige não é aceita. Dentro do fork, a entrega tem quatro partes.
+Concatenar os `chunk` na ordem dá o texto completo. Falha no meio do stream: `event: error` + `data: {"ticket_id": "TK-00042", "message": "A geração foi interrompida"}`, e o stream termina. Se nenhum modelo responder antes do primeiro trecho, a resposta é `503` JSON (formato da tabela de fallback).
 
-As decisões (documentos):
+### F3 Relatório de temas: Asynchronous Request-Reply
 
-- `README.md` com o diagnóstico da aplicação recebida e as tabelas das suas decisões (seções obrigatórias listadas abaixo)
-- `docs/adr/`: um arquivo por decisão, cada um marcado com o nível (corporativa, solução ou software)
-- `docs/refactoring-plan.md`: o plano, o piloto, a revisão do plano e o registro do handoff para o agente de IA
+```bash
+# 1. pedir (responde em < 1 s)
+curl -si -X POST localhost:8000/reports/topics -H "Content-Type: application/json" \
+  -d '{"start": "2026-08-01", "end": "2026-08-31"}'
+# HTTP/1.1 202 Accepted
+# Location: /reports/topics/status/<id>
+# Retry-After: 5
+# {"id":"<id>","state":"pending","status":"/reports/topics/status/<id>"}
 
-As provas (medições):
+# 2. consultar o status a cada Retry-After segundos
+curl -si localhost:8000/reports/topics/status/<id>
+# 200 {"state":"running","progress":"1800/5000"}
+# ... quando termina:
+# 303 See Other   Location: /reports/topics/<id>
+# ... ou, se não puder terminar (em até 60 s):
+# 200 {"state":"failed","progress":"0/5000","reason":"lote 3/34: nenhum modelo disponível (gateway respondeu 500)"}
 
-- `metrics/`: o script que mede o acoplamento e os resultados das três versões (CSV e gráfico A × I)
+# 3. obter o resultado (ou seguir o 303 direto com -L no passo 2)
+curl -s localhost:8000/reports/topics/<id>
+# 200 {"start":"2026-08-01","end":"2026-08-31","total_tickets":5000,"topics":[...]}
+```
 
-A execução (código e configuração):
+Campos além dos Contratos sugeridos: o corpo do `202` traz `id`, `state` e `status` (a mesma URL do `Location`) por conveniência; `progress` conta tickets processados; `GET /reports/topics/<id>` antes do fim responde `409`, e um id desconhecido responde `404`. O mês inteiro fica pronto em ~20–30 s (34 lotes, 17 em paralelo).
 
-- `app/`: a aplicação recebida, refatorada, chamando os modelos só pelo gateway e entregando cada feature no modo que você decidiu
-- `gateway/`: a configuração do gateway (capacidades, fallback, chaves, orçamentos e limites)
-- `compose.yaml`: sobe tudo com um único comando
-- `tests/characterization/`: os testes que garantem que a refatoração não mudou o comportamento
+### F4 Extrair dados do pedido: síncrono (timeout de 12 s)
 
-Os marcos no git:
+```bash
+curl -s -X POST localhost:8000/tickets/extraction -H "Content-Type: application/json" \
+  -d '{"ticket_id": "TK-00042", "text": "Meu pedido #481516 não chegou e já passou do prazo, urgente"}'
+# 200 {"ticket_id":"TK-00042","order_number":"#481516","product":null}
+```
 
-- tag `v1-coupled`: a aplicação como você recebeu, mais a suíte de caracterização
-- tag `v2-decoupled`: a aplicação refatorada, já atrás do gateway, com o mesmo comportamento
-- branch `main`: a versão final, com o modo de execução de cada feature decidido
+## Troca de modelo
 
-Como a entrega é avaliada: o corretor clona o seu fork, sobe o ambiente com um comando e provoca situações pelo provider simulado. Ele derruba um provider, derruba os modelos bons, troca um modelo e estoura um orçamento, e em cada caso confere se o sistema faz exatamente o que os seus ADRs e o seu README dizem. Em resumo: você entrega as decisões, a prova de que elas funcionam e o código que as executa.
+Arquivo: **`gateway/config.yaml`**. Altere o campo `model` do destino desejado. Exemplo: classificação com o modelo barato no primário.
 
-Seções obrigatórias do README:
+```yaml
+  - model_name: helpdesk-classify
+    litellm_params:
+      model: openai/gpt-fake-mini        # era openai/gpt-fake-large
+```
 
-- Visão geral: a solução em 1 a 2 parágrafos, incluindo como o sistema se comporta quando um provider cai
-- Diagnóstico da v1: as quatro dores reproduzidas, com comando, resultado observado e causa no código
-- Como rodar: subida, testes de caracterização e script de métrica, com os comandos exatos
-- Métrica: a leitura dos três gráficos (o que saiu de onde, e por quê) e as exceções declaradas
-- Tabela de capacidades: capacidade lógica, feature que a usa, modelo primário, fallback técnico, política com modelo fraco e número máximo de tentativas por destino
-- Tabela de fallback: para cada feature, o que acontece quando não há modelo `large` disponível (qual resposta, qual status)
-- Fluxos: para cada feature, o modo escolhido e como consumir o resultado, com o `curl` exato
-- Troca de modelo: qual arquivo alterar, o que alterar e qual comando executar
-- Roteiro de governança: os comandos que demonstram a recusa por orçamento e por limite de requisições
-- Mapa de decisões: tabela com cada ADR, seu nível e uma linha de resumo
+Para trocar de provider, mude também `api_base` e `api_key` para os do outro provider (os dois pares aparecem nos outros destinos do arquivo) e ajuste `input_cost_per_token`/`output_cost_per_token` (preços no README do provider), para o orçamento continuar correto.
 
-## Ordem de execução sugerida
+Aplicar e conferir (só o gateway reinicia; a aplicação não é reconstruída nem reiniciada):
 
-**1.** Reconhecimento: suba o ambiente, leia o README do provider simulado, leia o código de `app/` e `edge/nginx.conf`, e chame as quatro tarefas nos modelos `large` e `mini` direto no provider.
+```bash
+docker inspect -f '{{.State.StartedAt}}' $(docker compose ps -q app)      # anote
+docker compose restart gateway
+until curl -sf localhost:4000/health/readiness > /dev/null; do sleep 1; done
+curl -s -X POST localhost:8000/tickets/classification -H "Content-Type: application/json" \
+  -d '{"ticket_id": "TK-1", "text": "pedido atrasado"}'
+curl -s "localhost:8090/admin/calls?last=1"                                # "model":"gpt-fake-mini"
+docker inspect -f '{{.State.StartedAt}}' $(docker compose ps -q app)      # o mesmo de antes
+```
 
-**2.** Diagnóstico: reproduza as quatro dores do cenário com os modos de falha do provider e registre o que observou e onde está a causa.
+## Roteiro de governança
 
-**3.** Testes de caracterização contra a aplicação recebida. Marque a tag `v1-coupled`.
+Chaves criadas automaticamente pelo `gateway-init` ([ADR 0006](docs/adr/0006-governanca-chaves-orcamentos-limites.md)): `sk-demo-budget-0001` (orçamento de US$ 0,0001; uma classificação custa ~US$ 0,00014) e `sk-demo-rpm-0001` (2 requisições por minuto). As requisições vão direto ao gateway (`localhost:4000`), que é quem recusa.
 
-**4.** Escreva o script de métrica seguindo a régua do requisito 3 e meça a `v1`.
+```bash
+# 0. reaplicar as chaves (zera o gasto das chaves de demonstração) e zerar o registro do provider
+docker compose run --rm gateway-init
+curl -s -X POST localhost:8090/admin/reset
 
-**5.** Escreva o plano, suba o gateway e faça o piloto em um componente. Meça, revise o plano.
+BODY='{"model": "helpdesk-classify", "messages": [{"role": "user", "content": "TASK: classify\nPedido atrasado"}]}'
 
-**6.** Escale a refatoração com o agente, sempre com testes e métrica como juízes. Meça, marque a tag `v2-decoupled`.
+# 1. orçamento: a 1ª passa e consome mais que o orçamento; a 2ª é recusada pelo gateway
+for i in 1 2; do curl -s -o /dev/null -w "orcamento #$i -> %{http_code}\n" localhost:4000/v1/chat/completions \
+  -H "Authorization: Bearer sk-demo-budget-0001" -H "Content-Type: application/json" -d "$BODY"; done
+# orcamento #1 -> 200
+# orcamento #2 -> 429     {"error":{"message":"Budget has been exceeded! ...","type":"budget_exceeded",...}}
+curl -s "localhost:8090/admin/calls?last=100" | grep -o '"id"' | wc -l     # 1: a recusada não chegou ao provider
 
-**7.** Configure governança e resiliência no gateway e teste cada modo de falha do provider simulado.
+# 2. limite de requisições: 2 por minuto
+for i in 1 2 3; do curl -s -o /dev/null -w "limite #$i -> %{http_code}\n" localhost:4000/v1/chat/completions \
+  -H "Authorization: Bearer sk-demo-rpm-0001" -H "Content-Type: application/json" -d "$BODY"; done
+# limite #1 -> 200
+# limite #2 -> 200
+# limite #3 -> 429        {"error":{"message":"Rate limit exceeded for api_key: ... Limit type: requests. Current limit: 2", ...}}
+curl -s "localhost:8090/admin/calls?last=100" | grep -o '"id"' | wc -l     # 3: só as 2 aceitas chegaram
+```
 
-**8.** Decida o fluxo de cada feature, implemente, atualize os testes na `main` e meça a versão final.
+Para repetir o passo 2, espere 1 minuto (a janela do limite). O gasto de qualquer chave pode ser consultado com a chave mestra: `curl -s "localhost:4000/key/info?key=sk-helpdesk-app-0001" -H "Authorization: Bearer sk-gateway-master-0001"`.
 
-**9.** Escreva os ADRs e o README. Se um ADR descreve algo que você não consegue demonstrar pelo `/admin/calls` ou pela borda, ou o ADR ou o código estão errados.
+## Mapa de decisões
 
-**10.** Faça a verificação final do zero: num clone limpo do seu fork, suba o ambiente seguindo apenas o seu README e percorra os critérios de aceite item a item.
+| ADR | nível | resumo |
+|---|---|---|
+| [0001](docs/adr/0001-politica-de-providers-e-teto-de-gasto.md) | corporativa | Só OpenAI e Anthropic, acessados exclusivamente por um gateway que guarda as credenciais; teto de US$ 50/30 dias para o helpdesk |
+| [0002](docs/adr/0002-ai-gateway-litellm.md) | solução | LiteLLM Proxy self-hosted entre `app` e providers; app fala só o formato OpenAI com o gateway |
+| [0003](docs/adr/0003-capacidades-logicas-e-mapeamento.md) | solução | Um nome lógico por capacidade de negócio; primário, backup e economy mapeados no gateway |
+| [0004](docs/adr/0004-modo-de-execucao-por-feature.md) | solução | F1 e F4 síncronas com timeout; F2 em streaming SSE; F3 em Asynchronous Request-Reply no próprio processo |
+| [0005](docs/adr/0005-politica-de-fallback.md) | solução | Timeout, retry (2 tentativas/destino) e fallback no gateway; `mini` aceito em F1/F2/F3, recusado em F4 (30% de erro) |
+| [0006](docs/adr/0006-governanca-chaves-orcamentos-limites.md) | solução | Chaves virtuais com orçamento, limite de requisições e acesso só às capacidades públicas; preços declarados |
+| [0007](docs/adr/0007-servicos-de-suporte-do-gateway.md) | solução | `gateway-db` (Postgres) e `gateway-init` (bootstrap das chaves) justificados pelo requisito 5 e pelo "sem passo manual" |
+| [0008](docs/adr/0008-leitura-da-metrica.md) | software | Leitura da Main Sequence nas três versões; `schemas` declarado estável por natureza |
+| [0009](docs/adr/0009-portas-e-adaptadores.md) | software | Portas e adaptadores: `adapters.gateway` é o único que chama o gateway; só `main` o monta |
 
-## Dicas finais
+Plano de refatoração, piloto, revisão e handoff para o agente: [`docs/refactoring-plan.md`](docs/refactoring-plan.md).
 
-O `/admin/calls` é o seu melhor amigo. Toda afirmação sobre fallback, retry, troca de modelo ou orçamento pode ser conferida nele em segundos. Se você acha que o fallback funcionou mas o registro mostra uma única chamada ao provider primário, quem respondeu não foi quem você pensa.
+## Estrutura
 
-A régua da métrica é fixa justamente para que ninguém ajuste a medida ao resultado. Se o seu script der, para a `v1`, números diferentes dos que a definição produz à mão para dois ou três módulos, o erro está no script. E não desenhe o código em função da fórmula (ex.: um import só para tirar um módulo da zona): a métrica aponta onde olhar, e o ADR precisa explicar por que a estrutura ficou melhor.
-
-Streaming só funciona se nada no caminho acumular a resposta. Framework, middleware de compressão, gateway e proxy podem segurar os trechos e entregar tudo de uma vez no fim; se o `curl -N` pela borda mostrar o texto chegando em bloco, procure o buffer na sua própria cadeia, peça por peça.
-
-Streaming e assíncrono resolvem problemas diferentes. Streaming muda a espera percebida, mas a conexão continua aberta; assíncrono libera a conexão, mas cobra estado e mais peças. Se uma escolha sua resolve o requisito de experiência por acidente, o ADR vai denunciar.
-
-Fallback com modelo fraco não é um checkbox. Antes de ligar, olhe o que o `mini` devolve em cada tarefa. A pergunta do ADR não é "o gateway consegue fazer fallback?", é "uma resposta pior é melhor que nenhuma resposta, para quem consome esta feature?".
-
-Uma boa entrega é enxuta: cada peça existe por causa de um requisito, e cada decisão tem nome, nível, motivo e prova.
+```
+app/helpdesk/            main.py (composição + HTTP), ports.py, schemas.py, adapters/, features/
+gateway/                 config.yaml (capacidades, preços, retry, fallback), bootstrap_keys.py (chaves)
+tests/characterization/  suíte de caracterização (golden em golden/)
+tests/acceptance/        critérios de aceite da main (experiência, resiliência, governança)
+metrics/                 coupling.py + results/ (CSV e gráfico das três versões)
+docs/                    refactoring-plan.md e adr/
+compose.yaml             provider-fake, edge, gateway, gateway-db, gateway-init, app
+```

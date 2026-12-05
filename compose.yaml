@@ -15,26 +15,64 @@ services:
       app:
         condition: service_healthy
 
+  # AI Gateway (ADR 0002). Único serviço que recebe as chaves dos providers.
   gateway:
     image: ghcr.io/berriai/litellm:v1.102.1
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     env_file: .env
+    environment:
+      DATABASE_URL: postgresql://litellm:${GATEWAY_DB_PASSWORD}@gateway-db:5432/litellm
+      STORE_MODEL_IN_DB: "False"
+    ports:
+      - "4000:4000"
     volumes:
       - ./gateway/config.yaml:/app/config.yaml:ro
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/readiness')"]
       interval: 3s
       timeout: 3s
-      retries: 40
+      retries: 60
     depends_on:
       provider-fake:
+        condition: service_healthy
+      gateway-db:
+        condition: service_healthy
+
+  # Banco do gateway: chaves virtuais, gasto e orçamento (ADR 0007).
+  gateway-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${GATEWAY_DB_PASSWORD}
+      POSTGRES_DB: litellm
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Cria as chaves virtuais sem passo manual e termina (ADR 0007).
+  gateway-init:
+    image: ghcr.io/berriai/litellm:v1.102.1
+    entrypoint: ["python", "/bootstrap/bootstrap_keys.py"]
+    environment:
+      GATEWAY_INTERNAL_URL: http://gateway:4000
+      GATEWAY_MASTER_KEY: ${GATEWAY_MASTER_KEY}
+      HELPDESK_GATEWAY_KEY: ${HELPDESK_GATEWAY_KEY}
+      DEMO_BUDGET_GATEWAY_KEY: ${DEMO_BUDGET_GATEWAY_KEY}
+      DEMO_RPM_GATEWAY_KEY: ${DEMO_RPM_GATEWAY_KEY}
+    volumes:
+      - ./gateway/bootstrap_keys.py:/bootstrap/bootstrap_keys.py:ro
+    restart: "no"
+    depends_on:
+      gateway:
         condition: service_healthy
 
   app:
     build: ./app
     environment:
       GATEWAY_URL: http://gateway:4000
-      GATEWAY_KEY: ${GATEWAY_MASTER_KEY}
+      GATEWAY_KEY: ${HELPDESK_GATEWAY_KEY}
     volumes:
       - ./data:/data:ro
     healthcheck:
@@ -43,5 +81,5 @@ services:
       timeout: 3s
       retries: 20
     depends_on:
-      gateway:
-        condition: service_healthy
+      gateway-init:
+        condition: service_completed_successfully

@@ -138,3 +138,12 @@ Os três juízes, rodados de novo por mim depois do relatório: **13 passed**; m
 | schemas | 5 | 0 | 0.00 | 0.00 | 1.00 | sim, **exceção declarada** em [0008](adr/0008-leitura-da-metrica.md) |
 
 Critério de pronto: os itens 1 a 5 e o item da revisão foram atendidos. O que todo mundo importa agora é `ports` (abstrato, A = 1) e não mais `config`/`llm` (concretos). A dependência mais pesada do sistema passou a apontar para uma abstração estável.
+
+## 6. Depois da tag: medição da `main`
+
+Na `main` entraram governança e resiliência (só configuração do gateway) e os modos de execução (F2 em SSE, F3 assíncrona). A estrutura definida no plano revisado absorveu as duas mudanças sem perder a forma:
+
+- a execução assíncrona entrou como **mais uma porta** (`JobRunner`/`JobProgress` em `ports.py`) com um adaptador concreto (`adapters.memory_jobs`), montado em `main`. A feature `report` não sabe que roda em background;
+- o streaming entrou como mais um método da porta existente (`TextGenerator.stream`), e as exceções do contrato (`GenerationUnavailable`, `GenerationInterrupted`) ficaram na porta. Por isso `ports` vai de A = 1,00 para 0,67 (D = 0,33), ainda longe da zona de dor.
+
+[`metrics/results/main.csv`](../metrics/results/main.csv): nenhum componente na zona de dor além de `schemas` (exceção declarada); `adapters.gateway` com Ca = 1 (só `main`); `features.*` com I = 0,67 e dependentes só de `ports` e `schemas`.
